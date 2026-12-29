@@ -42,14 +42,34 @@ def evento_base(**kw):
 
 
 # ---------------------------------------------------------- 1. extracao Sympla
-html_sympla = (FIXTURES / "sympla_goiania.html").read_text(encoding="utf-8")
-brutos = coletar.extrai_sympla(html_sympla)
-verifica("sympla: extrai eventos do fixture", len(brutos) >= 30, f"so {len(brutos)}")
 cidade_teste = {"nome": "Goiânia", "uf": "GO", "slugSympla": "goiania-go", "slugEventbrite": "x"}
-normalizados = [n for n in (coletar.normaliza_sympla(b, cidade_teste) for b in brutos) if n]
+cidade_sp = {"nome": "São Paulo", "uf": "SP", "slugSympla": "sao-paulo-sp", "slugEventbrite": "x"}
+HOJE_FIXTURE = "2026-12-28"
+normalizados = []
+for _arq, _cid in (("sympla_goiania.html", cidade_teste), ("sympla_saopaulo.html", cidade_sp)):
+    _html = (FIXTURES / _arq).read_text(encoding="utf-8")
+    brutos = coletar.extrai_sympla(_html)
+    verifica(f"sympla: extrai os 24 cartoes de {_arq}", len(brutos) == 24, f"so {len(brutos)}")
+    _evs = [n for n in (coletar.normaliza_sympla(b, _cid, HOJE_FIXTURE) for b in brutos) if n]
+    verifica(f"sympla: normaliza todos de {_arq}", len(_evs) == len(brutos), f"{len(_evs)} de {len(brutos)}")
+    normalizados += _evs
+verifica("sympla: le o total de resultados", coletar.total_sympla(_html) > 1000)
 verifica("sympla: normaliza todos com nome/data/url", all(e["nome"] and e["dataInicio"] and e["urlInfo"] for e in normalizados))
-verifica("sympla: datas em formato ISO", all(len(e["dataInicio"]) == 10 and e["dataInicio"][4] == "-" for e in normalizados))
+verifica("sympla: datas em formato ISO e em ordem", all(len(e["dataInicio"]) == 10 and (not e["dataFim"] or e["dataFim"] >= e["dataInicio"]) for e in normalizados))
 verifica("sympla: urls https", all(e["urlInfo"].startswith("https://") for e in normalizados))
+for _txt, _esperado in (
+    ("Sáb, 10 jan 2027 · 20h30", ("2027-01-10", "20:30", "")),
+    ("Qui, 31 dez · 9h", ("2026-12-31", "09:00", "")),
+    ("26 a 27 fev 2027", ("2027-02-26", "", "2027-02-27")),
+    ("31 dez 2026 a 1 jan 2027", ("2026-12-31", "", "2027-01-01")),
+    ("9 jan a 5 mar 2027", ("2027-01-09", "", "2027-03-05")),
+    ("Hoje · 21h", ("2026-12-28", "21:00", "")),
+    ("Amanhã · 21h", ("2026-12-29", "21:00", "")),
+    ("em breve", ("", "", "")),
+):
+    verifica(f"sympla: data '{_txt}'", coletar.parse_quando_sympla(_txt, HOJE_FIXTURE) == _esperado)
+_sug = {"nome": "Festa em Ipojuca", "url": "https://x/1", "quando": "31 dez · 21h", "cidade": "Ipojuca", "uf": "PE", "imagem": ""}
+verifica("sympla: descarta sugestao de outro estado", coletar.normaliza_sympla(_sug, cidade_teste, HOJE_FIXTURE) is None)
 
 # ------------------------------------------------------ 2. extracao Eventbrite
 html_eb = (FIXTURES / "eventbrite_goiania.html").read_text(encoding="utf-8")
@@ -79,12 +99,14 @@ _gp1 = coletar.normaliza_goianiapulsa({"url": "https://goianiapulsa.tur.br/event
 verifica("goiania pulsa: 'Goiânia e Trindade' fica Goiânia", _gp1["cidade"] == "Goiânia")
 
 # ------------------------------------ 2c. CCGO e Ulysses (fontes oficiais)
-html_ccgo = (FIXTURES / "ccgo.html").read_text(encoding="utf-8", errors="ignore")
-norm_ccgo = [n for n in (coletar.normaliza_ccgo(b) for b in coletar.extrai_ccgo(html_ccgo)) if n]
-verifica("ccgo: extrai eventos do fixture", len(norm_ccgo) >= 20, f"so {len(norm_ccgo)}")
-verifica("ccgo: todos em Goiânia com fonte oficial", all(e["cidade"] == "Goiânia" and e["tipoFonte"] == "oficial" for e in norm_ccgo))
-verifica("ccgo: intervalo '22 a 24/10/2026'", coletar._parse_intervalo_ddmm("22 a 24/10/2026") == ("2026-10-22", "2026-10-24"))
-verifica("ccgo: data simples", coletar._parse_intervalo_ddmm("23/10/2026 - Teatro") == ("2026-10-23", ""))
+_ler = lambda nome: (FIXTURES / nome).read_text(encoding="utf-8", errors="ignore")
+verifica("ccgo: acha as paginas de evento, sem feed nem paginacao",
+         coletar.extrai_links_ccgo(_ler("ccgo.html")) == ["https://www.ccgo.com.br/eventos/feliz-ano-novo/"])
+_cc = coletar.extrai_ccgo(_ler("ccgo_evento.html"), "https://www.ccgo.com.br/eventos/x/") or {}
+verifica("ccgo: titulo e intervalo do evento",
+         (_cc.get("nome"), _cc.get("dataInicio"), _cc.get("dataFim")) == ("14º Preview Goiâniacal", "2026-11-22", "2026-11-24"), str(_cc))
+verifica("ccgo: espaco e fonte oficial", "Pavilhão Verde" in _cc.get("local", "") and _cc.get("tipoFonte") == "oficial")
+verifica("ccgo: aviso de recesso sem data de evento e descartado", coletar.extrai_ccgo(_ler("ccgo_aviso.html"), "https://x/") is None)
 
 html_uly = (FIXTURES / "ulysses.html").read_text(encoding="utf-8", errors="ignore")
 norm_uly = [n for n in (coletar.normaliza_ulysses(b) for b in coletar.extrai_ulysses(html_uly)) if n]
@@ -124,11 +146,6 @@ verifica("extenso: '16 a 19 de Julho'", coletar.extrai_datas_texto_pt("de 16 a 1
 verifica("extenso: 'até 19 de Julho' vira em cartaz", coletar.extrai_datas_texto_pt("promoção até 19 de Julho", "2026-07-12") == ("2026-07-12", "2026-07-19"))
 verifica("extenso: dia único", coletar.extrai_datas_texto_pt("acontece dia 20 de junho de 2026", "2026-07-12") == ("2026-06-20", ""))
 verifica("extenso: sem ano NUNCA vira ano seguinte", coletar.extrai_datas_texto_pt("dia 25 de abril", "2026-07-12")[0] == "2026-04-25")
-
-# ------------------------------------------------------------- 3. parse datas
-verifica("data pt: 'Sex, 17 Jul - 2026 · 23:00'", coletar._parse_data_pt("Sex, 17 Jul - 2026 · 23:00") == ("2026-07-17", "23:00"))
-verifica("data pt: sem hora", coletar._parse_data_pt("Dom, 1 Mar - 2027") == ("2027-03-01", ""))
-verifica("data utc->local", coletar._data_utc_para_local("2026-07-18T02:00:00+00:00") == ("2026-07-17", "23:00"))
 
 # ------------------------------------------------------------ 4. duplicidades
 a = evento_base()

@@ -7,10 +7,10 @@ Aparecida e Brasília". Status de implementação após sondagem técnica real d
 
 | Fonte | Cidade | Como coleta |
 |---|---|---|
-| Sympla | todas monitoradas | JSON embutido nas páginas por cidade |
-| Eventbrite | todas monitoradas | window.__SERVER_DATA__ (só aceita evento com local na cidade) |
+| Sympla | todas monitoradas | cartões HTML da busca por cidade, paginada (`eventos?city=<slug>&page=N`, formato de dez/2026); traz data, hora e cidade, mas não o local |
+| Eventbrite | todas monitoradas | window.__SERVER_DATA__ (só aceita evento com local na cidade); recusa o acesso do servidor do GitHub (erro 405) desde dez/2026 |
 | Goiânia Pulsa | Goiânia (agenda oficial de turismo) | cartões HTML `evento-item` |
-| Centro de Convenções Goiânia (ccgo.com.br/eventos) | Goiânia | cartões `grid-entry` (título + data/intervalo + espaço) |
+| Centro de Convenções Goiânia (ccgo.com.br/eventos) | Goiânia | links da página de eventos + página de cada evento (site refeito em nov/2026) |
 | Shopping Cerrado (acontece) | Goiânia | listagem + página de cada post (datas por extenso) |
 | Ulysses Centro de Convenções (ulysses.tur.br/agenda) | Brasília | JSON-LD schema.org/Event completo (com hora) |
 | Theatro Municipal SP (theatromunicipal.org.br) | São Paulo | itens de grade da listagem (link + datas) + títulos pela API REST do WordPress |

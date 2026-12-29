@@ -40,3 +40,7 @@ jobs:
             git commit -m "Atualiza eventos ($(date -u +%Y-%m-%d))"
             git push
           fi
+
+      # Depois de publicar: acusa fonte quebrada sem segurar as demais.
+      - name: Conferir fontes
+        run: python scripts/coletar.py --verifica-fontes

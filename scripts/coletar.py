@@ -3,7 +3,7 @@
 Eventos - Partiu?! : robo de coleta de eventos reais.
 
 Fontes (plataformas publicas de venda de ingressos):
-  - Sympla     : paginas publicas por cidade (payload JSON embutido no HTML)
+  - Sympla     : busca publica por cidade (cartoes de evento no HTML)
   - Eventbrite : paginas publicas de busca por cidade (window.__SERVER_DATA__)
 
 Saida: docs/dados.js  ->  window.EVENTOS_DATA = {...}
@@ -15,13 +15,15 @@ Regras de honestidade dos dados:
   - Todo evento carrega nome da fonte + URL original + horario da coleta.
 
 Uso:
-  python scripts/coletar.py    # coleta e grava docs/dados.js
+  python scripts/coletar.py                     # coleta e grava docs/dados.js
+  python scripts/coletar.py --verifica-fontes   # falha se a Sympla veio vazia
 """
 import json
 import re
 import sys
 import time
 import unicodedata
+import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -30,7 +32,15 @@ RAIZ = Path(__file__).resolve().parent.parent
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
 FUSO_BRASILIA = timezone(timedelta(hours=-3))
 PAUSA_ENTRE_REQUISICOES = 1.5  # segundos, para nao sobrecarregar as fontes
-PAGINAS_SYMPLA_POR_CIDADE = 3
+PAGINAS_SYMPLA_POR_CIDADE = 6  # 24 eventos por pagina
+PAGINAS_SYMPLA_POR_TIPO = 2
+FILTROS_SYMPLA = [
+    ("show-musica-festa", "&cl=musica-e-balada"),
+    ("teatro-espetaculo", "&cl=teatro"),
+    ("experiencias", "&cl=passeios-e-tours"),
+    ("gratuitos", "&isfree=true"),
+]
+MINIMO_SYMPLA = 100  # abaixo disso o workflow acusa falha
 MAX_DIAS_FUTURO = 240  # ignora eventos a mais de ~8 meses (incham o arquivo)
 
 MESES_PT = {"jan": 1, "fev": 2, "mar": 3, "abr": 4, "mai": 5, "jun": 6,
@@ -50,6 +60,10 @@ def normaliza_nome(texto):
     t = sem_acento(texto).lower()
     t = re.sub(r"[^a-z0-9 ]+", " ", t)
     return re.sub(r"\s+", " ", t).strip()
+
+
+class AcessoRecusado(Exception):
+    """A fonte nao permite acesso automatizado."""
 
 
 def baixa(url):
@@ -124,125 +138,121 @@ def eh_gratuito(nome, descricao=""):
 
 # ---------------------------------------------------------------- Sympla
 
-def _desescapa_rsc(html):
-    pedacos = re.findall(r'self\.__next_f\.push\(\[1,"((?:[^"\\]|\\.)*)"\]\)', html)
-    return "".join(
-        p.encode("utf-8").decode("unicode_escape").encode("latin-1", "ignore").decode("utf-8", "ignore")
-        for p in pedacos
-    )
-
-
 def extrai_sympla(html):
-    """Extrai os arrays "data":[...] do payload RSC, guardando a colecao (uuid) de origem."""
-    blob = _desescapa_rsc(html)
+    """Le os cartoes de evento da busca da Sympla (nome, link, data, cidade)."""
     eventos = []
-    for m in re.finditer(r'"data":\[\{', blob):
-        ini = m.end() - 2
-        prof, fim = 0, -1
-        for i in range(ini, min(len(blob), ini + 500000)):
-            c = blob[i]
-            if c == "[":
-                prof += 1
-            elif c == "]":
-                prof -= 1
-                if prof == 0:
-                    fim = i + 1
-                    break
-        if fim < 0:
+    for cartao in re.findall(r'<article[^>]*data-testid="event-card".*?</article>', html, re.S):
+        m = re.search(r'<a href="(https://[^"]+)"[^>]*>(.*?)</a>', cartao, re.S)
+        if not m:
             continue
-        trecho_antes = blob[max(0, ini - 600):ini]
-        m_uuid = re.findall(r'"uuid":"([a-z0-9-]+)"', trecho_antes)
-        colecao = m_uuid[-1] if m_uuid else ""
-        try:
-            arr = json.loads(blob[ini:fim])
-        except json.JSONDecodeError:
-            continue
-        for ev in arr:
-            if isinstance(ev, dict) and "start_date" in ev and "name" in ev:
-                ev["_colecao"] = colecao
-                eventos.append(ev)
+        linhas = [_limpa_texto_html(p) for p in re.findall(r"<p[^>]*>(.*?)</p>", cartao, re.S)]
+        lugar = next((x for x in (re.match(r"^(.+?) · ([A-Z]{2})$", p) for p in linhas) if x), None)
+        img = re.search(r'<img src="(https://[^"]+)"', cartao)
+        eventos.append({
+            "url": m.group(1), "nome": _limpa_texto_html(m.group(2)),
+            "quando": linhas[0] if linhas else "",
+            "cidade": lugar.group(1) if lugar else "", "uf": lugar.group(2) if lugar else "",
+            "imagem": img.group(1) if img else "",
+        })
     return eventos
 
 
-def _parse_data_pt(texto):
-    """'Sex, 17 Jul - 2026 · 23:00' -> ('2026-07-17', '23:00')"""
-    m = re.search(r"(\d{1,2})\s+([A-Za-z]{3})\s*-\s*(\d{4})(?:\s*·\s*(\d{2}:\d{2}))?", texto or "")
-    if not m:
-        return "", ""
-    dia, mes_txt, ano, hora = m.groups()
-    mes = MESES_PT.get(sem_acento(mes_txt).lower()[:3])
-    if not mes:
-        return "", ""
-    return f"{ano}-{mes:02d}-{int(dia):02d}", hora or ""
+def total_sympla(html):
+    m = re.search(r"(\d[\d.]*)\s*eventos? encontrados?", re.sub(r"<[^>]+>", "", html))
+    return int(m.group(1).replace(".", "")) if m else 0
 
 
-def _data_utc_para_local(iso):
-    """'2026-07-18T02:00:00+00:00' -> ('2026-07-17','23:00') no fuso de Brasilia."""
-    try:
-        dt = datetime.fromisoformat(iso).astimezone(FUSO_BRASILIA)
-        return dt.strftime("%Y-%m-%d"), dt.strftime("%H:%M")
-    except (ValueError, TypeError):
-        return "", ""
+def parse_quando_sympla(texto, hoje):
+    """Devolve (inicio, hora, fim). A Sympla so omite o ano quando e o ano corrente.
+    'Sáb, 10 jan 2027 · 20h30' | '26 a 27 fev 2027' | '31 dez 2026 a 1 jan 2027'"""
+    t = sem_acento(texto.replace("·", " ")).lower()
+    m_hora = re.search(r"\b(\d{1,2})h(\d{2})?\b", t)
+    hora = f"{int(m_hora.group(1)):02d}:{m_hora.group(2) or '00'}" if m_hora else ""
+    if re.search(r"\bhoje\b", t):
+        return hoje, hora, ""
+    if re.search(r"\bamanha\b", t):
+        amanha = datetime.strptime(hoje, "%Y-%m-%d") + timedelta(days=1)
+        return amanha.strftime("%Y-%m-%d"), hora, ""
+
+    def iso(dia, mes, ano):
+        try:
+            return datetime(int(ano), MESES_PT[mes[:3]], int(dia)).strftime("%Y-%m-%d")
+        except (KeyError, ValueError):
+            return ""
+
+    m = re.search(r"(\d{1,2})(?: ([a-z]{3})[a-z]*)?(?: (\d{4}))? a (\d{1,2}) ([a-z]{3})[a-z]*(?: (\d{4}))?", t)
+    if m:
+        d1, m1, a1, d2, m2, a2 = m.groups()
+        a2 = a2 or hoje[:4]
+        return iso(d1, m1 or m2, a1 or a2), hora, iso(d2, m2, a2)
+    m = re.search(r"(\d{1,2}) ([a-z]{3})[a-z]*(?: (\d{4}))?", t)
+    if m:
+        return iso(m.group(1), m.group(2), m.group(3) or hoje[:4]), hora, ""
+    return "", "", ""
 
 
-def normaliza_sympla(bruto, cidade_alvo):
-    loc = bruto.get("location") or {}
-    formatos = bruto.get("start_date_formats") or {}
-    data_ini, hora_ini = _parse_data_pt(formatos.get("pt", ""))
-    if not data_ini:
-        data_ini, hora_ini = _data_utc_para_local(bruto.get("start_date", ""))
-    data_fim, hora_fim = _parse_data_pt((bruto.get("end_date_formats") or {}).get("pt", ""))
-    if not data_fim:
-        data_fim, hora_fim = _data_utc_para_local(bruto.get("end_date", ""))
-    nome = (bruto.get("name") or "").strip()
-    url = bruto.get("url") or ""
-    if not nome or not data_ini or not url:
+def normaliza_sympla(bruto, cidade_alvo, hoje=None, colecao=""):
+    hoje = hoje or datetime.now(FUSO_BRASILIA).strftime("%Y-%m-%d")
+    data_ini, hora, data_fim = parse_quando_sympla(bruto["quando"], hoje)
+    nome, url = bruto["nome"], bruto["url"]
+    # Para cidade sem eventos a Sympla mostra sugestoes do pais todo: fora do
+    # estado pesquisado nao entra.
+    if not nome or not data_ini or not bruto["cidade"] or bruto["uf"] != cidade_alvo["uf"]:
         return None
-    endereco = " ".join(x for x in [loc.get("address"), loc.get("address_num")] if x).strip()
     return {
         "nome": nome,
         "descricao": "",
-        "categorias": classifica(nome, dicas=[bruto.get("_colecao", "")]),
+        "categorias": classifica(nome, dicas=[colecao]),
         "dataInicio": data_ini,
-        "horaInicio": hora_ini,
+        "horaInicio": hora,
         "dataFim": data_fim,
-        "horaFim": hora_fim,
-        "local": (loc.get("name") or "").strip(),
-        "endereco": endereco,
-        "bairro": (loc.get("neighborhood") or "").strip(),
-        "cidade": (loc.get("city") or cidade_alvo["nome"]).strip(),
-        "uf": (loc.get("state") or cidade_alvo["uf"]).strip().upper(),
-        "lat": loc.get("lat"),
-        "lon": loc.get("lon"),
-        "gratuito": eh_gratuito(nome),
+        "horaFim": "",
+        "local": "",
+        "endereco": "",
+        "bairro": "",
+        "cidade": bruto["cidade"],
+        "uf": bruto["uf"],
+        "lat": None,
+        "lon": None,
+        "gratuito": colecao == "gratuitos" or eh_gratuito(nome),
         "online": False,
         "urlIngresso": url,
         "urlInfo": url,
-        "imagem": (bruto.get("images") or {}).get("lg") or "",
+        "imagem": bruto["imagem"],
         "fonte": "Sympla",
         "fonteUrl": url,
         "tipoFonte": "plataforma",
-        "organizador": ((bruto.get("organizer") or {}).get("name") or "").strip(),
+        "organizador": "",
     }
 
 
 def coleta_sympla(cidade, baixador=baixa):
+    """Percorre a busca geral da cidade e as buscas por tipo, que dao a categoria."""
+    slug = cidade["slugSympla"]
+    geral = f"https://www.sympla.com.br/eventos?city={slug}"
+    buscas = [("", geral, PAGINAS_SYMPLA_POR_CIDADE)] + [
+        (colecao, geral + filtro, PAGINAS_SYMPLA_POR_TIPO) for colecao, filtro in FILTROS_SYMPLA
+    ] + [("curso-workshop", f"https://www.sympla.com.br/eventos/{slug}/curso-workshop", 1)]
     eventos = []
-    for pagina in range(1, PAGINAS_SYMPLA_POR_CIDADE + 1):
-        sufixo = f"?page={pagina}" if pagina > 1 else ""
-        url = f"https://www.sympla.com.br/eventos/{cidade['slugSympla']}{sufixo}"
-        try:
-            html = baixador(url)
-        except Exception as erro:  # fonte fora do ar nao derruba a coleta
-            log(f"  AVISO sympla {cidade['slugSympla']} p{pagina}: {erro}")
-            break
-        brutos = extrai_sympla(html)
-        novos = [n for n in (normaliza_sympla(b, cidade) for b in brutos) if n]
-        log(f"  sympla {cidade['slugSympla']} p{pagina}: {len(novos)} eventos")
-        eventos.extend(novos)
-        if len(brutos) == 0:
-            break
-        time.sleep(PAUSA_ENTRE_REQUISICOES)
+    for colecao, base, max_paginas in buscas:
+        achados = 0
+        for pagina in range(1, max_paginas + 1):
+            url = base + (f"&page={pagina}" if pagina > 1 else "")
+            try:
+                html = baixador(url)
+            except Exception as erro:  # fonte fora do ar nao derruba a coleta
+                log(f"  AVISO sympla {slug} {colecao or 'geral'} p{pagina}: {erro}")
+                break
+            brutos = extrai_sympla(html)
+            novos = [n for n in (normaliza_sympla(b, cidade, colecao=colecao) for b in brutos) if n]
+            eventos.extend(novos)
+            achados += len(brutos)
+            time.sleep(PAUSA_ENTRE_REQUISICOES)
+            if not novos or achados >= total_sympla(html):
+                break
+        if not colecao and not eventos:
+            break  # cidade sem eventos: as buscas por tipo tambem viriam vazias
+    log(f"  sympla {slug}: {len({e['urlInfo'] for e in eventos})} eventos")
     return eventos
 
 
@@ -310,6 +320,11 @@ def coleta_eventbrite(cidade, baixador=baixa):
     url = f"https://www.eventbrite.com.br/d/brazil--{cidade['slugEventbrite']}/all-events/"
     try:
         html = baixador(url)
+    except urllib.error.HTTPError as erro:
+        if erro.code in (401, 403, 405, 429):
+            raise AcessoRecusado(erro) from erro
+        log(f"  AVISO eventbrite {cidade['slugEventbrite']}: {erro}")
+        return []
     except Exception as erro:
         log(f"  AVISO eventbrite {cidade['slugEventbrite']}: {erro}")
         return []
@@ -418,64 +433,64 @@ def coleta_goianiapulsa(baixador=baixa):
 
 # --------------------------------------------------------------- CCGO
 # Centro de Convencoes de Goiania (fonte oficial, prioridade da usuaria).
-# Cards do tipo: titulo + "23/10/2026 - Teatro Rio Vermelho" ou "22 a 24/10/2026 - Espaco Cerrado".
+# A pagina de eventos lista so os que ainda vao acontecer; data, hora e espaco
+# ficam na pagina de cada um. Avisos sem data (ex.: recesso) sao descartados.
 
 CCGO_URL = "https://www.ccgo.com.br/eventos/"
 
 
-def _parse_intervalo_ddmm(texto):
-    """'22 a 24/10/2026' -> ('2026-10-22','2026-10-24'); '23/10/2026' -> (data, '')."""
-    m = re.search(r"(\d{1,2})(?:\s*(?:a|e)\s*(\d{1,2}))?/(\d{1,2})/(\d{4})", texto)
-    if not m:
-        return "", ""
-    d1, d2, mes, ano = m.groups()
-    ini = f"{ano}-{int(mes):02d}-{int(d1):02d}"
-    fim = f"{ano}-{int(mes):02d}-{int(d2):02d}" if d2 else ""
-    return ini, fim
+def extrai_links_ccgo(html):
+    links = re.findall(r'href="(https://www\.ccgo\.com\.br/eventos/(?!feed|page)[^"/]+/)"', html)
+    return list(dict.fromkeys(links))
 
 
-def extrai_ccgo(html):
-    eventos = []
-    blocos = re.findall(r"<div data-ajax-id='\d+' class='[^']*grid-entry.*?(?=<div data-ajax-id='|\Z)", html, re.S)
-    for bloco in blocos:
-        m_link = re.search(r'href="(https://www\.ccgo\.com\.br/[^"]+)"', bloco)
-        textos = [_limpa_texto_html(t) for t in re.findall(r">([^<>]{3,200})<", bloco)]
-        textos = [t for t in textos if t]
-        i_data = next((i for i, t in enumerate(textos) if re.search(r"\d{1,2}/\d{1,2}/\d{4}", t)), -1)
-        if i_data < 0 or not m_link:
-            continue
-        titulo = " | ".join(textos[:i_data]).strip(" |")
-        linha_data = textos[i_data]
-        local = linha_data.split(" - ", 1)[1].strip() if " - " in linha_data else ""
-        eventos.append({"titulo": titulo, "linhaData": linha_data, "local": local, "url": m_link.group(1)})
-    return eventos
-
-
-def normaliza_ccgo(bruto):
-    data_ini, data_fim = _parse_intervalo_ddmm(bruto["linhaData"])
-    if not bruto["titulo"] or not data_ini:
+def extrai_ccgo(html, url):
+    """Le a pagina de um evento. Devolve None se nao houver data do evento."""
+    m_t = re.search(r"<title>(.*?)</title>", html, re.S)
+    titulo = re.sub(r"\s+-\s+CCGO$", "", _limpa_texto_html(m_t.group(1))) if m_t else ""
+    corpo = re.sub(r"<(style|script|svg)[^>]*>.*?</\1>", " ", html, flags=re.S)
+    nos = [re.sub(r"\s+", " ", _limpa_texto_html(n)) for n in re.split(r"<[^>]+>", corpo)]
+    nos = [n for n in nos if n]
+    data_ini = data_fim = ""
+    # selo da data: tres textos seguidos, "20" / "dezembro" / "2026"
+    for dia, mes, ano in zip(nos, nos[1:], nos[2:]):
+        if re.fullmatch(r"\d{1,2}", dia) and re.fullmatch(r"20\d{2}", ano) and sem_acento(mes).lower() in MESES_EXTENSO:
+            data_ini = _data_extenso(dia, mes, ano, ano)
+            break
+    if not titulo or not data_ini:
         return None
+
+    def depois_de(rotulo):
+        i = next((i for i, n in enumerate(nos[:-1]) if n == rotulo), -1)
+        return nos[i + 1] if i >= 0 and not nos[i + 1].endswith(":") else ""
+
+    ini, fim = extrai_datas_texto_pt(depois_de("Data:"), data_ini)
+    if ini == data_ini and fim > ini:
+        data_fim = fim
+    m_hora = re.match(r"(\d{1,2})(?:h|:)(\d{2})?", depois_de("Hora:"))
+    hora = f"{int(m_hora.group(1)):02d}:{m_hora.group(2) or '00'}" if m_hora else ""
+    espaco = depois_de("Local:")
     return {
-        "nome": bruto["titulo"],
+        "nome": titulo,
         "descricao": "",
-        "categorias": classifica(bruto["titulo"]),
+        "categorias": classifica(titulo),
         "dataInicio": data_ini,
-        "horaInicio": "",
+        "horaInicio": hora,
         "dataFim": data_fim,
         "horaFim": "",
-        "local": ("Centro de Convenções de Goiânia" + (" - " + bruto["local"] if bruto["local"] else "")),
+        "local": "Centro de Convenções de Goiânia" + (" - " + espaco if espaco else ""),
         "endereco": "Rua 4, 1400, Setor Central",
         "bairro": "Setor Central",
         "cidade": "Goiânia",
         "uf": "GO",
         "lat": None, "lon": None,
-        "gratuito": eh_gratuito(bruto["titulo"]),
+        "gratuito": eh_gratuito(titulo),
         "online": False,
-        "urlIngresso": bruto["url"],
-        "urlInfo": bruto["url"],
+        "urlIngresso": url,
+        "urlInfo": url,
         "imagem": "",
         "fonte": "Centro de Convenções GO",
-        "fonteUrl": bruto["url"],
+        "fonteUrl": url,
         "tipoFonte": "oficial",
         "organizador": "",
     }
@@ -483,14 +498,22 @@ def normaliza_ccgo(bruto):
 
 def coleta_ccgo(baixador=baixa):
     try:
-        html = baixador(CCGO_URL)
+        links = extrai_links_ccgo(baixador(CCGO_URL))
     except Exception as erro:
         log(f"  AVISO ccgo: {erro}")
         return []
-    novos = [n for n in (normaliza_ccgo(b) for b in extrai_ccgo(html)) if n]
-    log(f"  centro de convencoes goiania: {len(novos)} eventos")
-    time.sleep(PAUSA_ENTRE_REQUISICOES)
-    return novos
+    eventos = []
+    for url in links[:20]:  # limite de cortesia
+        time.sleep(PAUSA_ENTRE_REQUISICOES)
+        try:
+            ev = extrai_ccgo(baixador(url), url)
+        except Exception as erro:
+            log(f"  AVISO ccgo {url}: {erro}")
+            continue
+        if ev:
+            eventos.append(ev)
+    log(f"  centro de convencoes goiania: {len(eventos)} eventos ({len(links)} paginas)")
+    return eventos
 
 
 # --------------------------------------------------------------- Ulysses (Brasilia)
@@ -995,10 +1018,17 @@ def remove_passados_e_distantes(eventos, hoje=None):
 def executa(cidades, baixador=baixa, agora=None):
     agora = agora or datetime.now(FUSO_BRASILIA)
     todos = []
+    eventbrite_recusou = False
     for cidade in cidades:
         log(f"cidade: {cidade['nome']}/{cidade['uf']}")
         todos.extend(coleta_sympla(cidade, baixador))
-        todos.extend(coleta_eventbrite(cidade, baixador))
+        if eventbrite_recusou:
+            continue
+        try:
+            todos.extend(coleta_eventbrite(cidade, baixador))
+        except AcessoRecusado as erro:
+            eventbrite_recusou = True
+            log(f"  AVISO eventbrite recusou o acesso ({erro}); nao insiste nas demais cidades")
     # Fontes oficiais/institucionais por regiao (eventos que nao passam por bilheteria)
     monitora = {normaliza_nome(c["nome"]) for c in cidades}
     monitora_goiania = "goiania" in monitora
@@ -1063,6 +1093,17 @@ def grava_dados_js(dados, caminho):
     log(f"gravado {caminho} ({len(conteudo) // 1024} KB)")
 
 
+def verifica_fontes():
+    """Falha (e o GitHub avisa por e-mail) se a fonte principal parou de render."""
+    texto = (RAIZ / "docs" / "dados.js").read_text(encoding="utf-8")
+    eventos = json.loads(texto[texto.find("{"):texto.rfind(";")])["eventos"]
+    da_sympla = sum(1 for e in eventos if e["fonte"] == "Sympla")
+    if da_sympla < MINIMO_SYMPLA:
+        log(f"ALERTA: so {da_sympla} eventos da Sympla; a pagina deve ter mudado de formato.")
+        sys.exit(1)
+    log(f"fontes ok: {da_sympla} eventos da Sympla, {len(eventos)} no total")
+
+
 def principal():
     cidades = json.loads((RAIZ / "dados" / "cidades_monitoradas.json").read_text(encoding="utf-8"))
     dados = executa(cidades)
@@ -1073,4 +1114,7 @@ def principal():
 
 
 if __name__ == "__main__":
-    principal()
+    if "--verifica-fontes" in sys.argv:
+        verifica_fontes()
+    else:
+        principal()
